@@ -4,17 +4,22 @@ All panel HTTP traffic goes through this client; Telegram never receives raw
 validation bodies (which can contain passwords and proxy credentials).
 """
 
+import binascii
+import json
 import os
 import re
 import threading
+from base64 import b64decode
 from decimal import Decimal, InvalidOperation, localcontext
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import requests
 
 SUPPORTED_PANEL = "5.6.0"
 MAX_DURATION = 2_147_483_647  # app/models/validators.py
 MAX_TRAFFIC = 2**63 - 1  # app/db/models.py: signed BigInteger data_limit
+PAGE_SIZE = 500
+JWT_PREFIX = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
 
 
 class PanelError(Exception):
@@ -94,17 +99,82 @@ def create_payload(name, gb, days, group_ids):
     }
 
 
+def _b64_text(value):
+    try:
+        return b64decode(value.encode() + b"=" * (-len(value) % 4), altchars=b"-_", validate=True).decode()
+    except (binascii.Error, ValueError, UnicodeError):
+        return None
+
+
+def _payload_identity(data):
+    # app/utils/jwt.py: "v2|v3,<user id>,<issued at>" or legacy "<username>,<issued at>".
+    parts = (data or "").split(",")
+    try:
+        if len(parts) == 3 and parts[0] in {"v2", "v3"}:
+            int(parts[2])
+            return int(parts[1])
+        if len(parts) == 2 and parts[0]:
+            int(parts[1])
+            return parts[0]
+    except ValueError:
+        pass
+    return None
+
+
+def token_identity(token):
+    """User id or username named by a PasarGuard subscription token.
+
+    PasarGuard puts the issue time in each token, so a pasted link never equals
+    a freshly generated subscription_url. The signature cannot be checked
+    without the panel secret; the result only selects which user to fetch.
+    """
+    if len(token) < 15:
+        return None
+    if token.startswith(JWT_PREFIX):
+        try:
+            payload = json.loads(_b64_text(token.split(".")[1]) or "null")
+        except ValueError:
+            return None
+        if isinstance(payload, dict) and payload.get("access") == "subscription" and payload.get("sub"):
+            return str(payload["sub"])
+        return None
+    if "." in token:
+        return _payload_identity(_b64_text(token.rpartition(".")[0]))
+    return _payload_identity(_b64_text(token[:-10]))
+
+
+def subscription_identity(url):
+    # Links end with /<token>, optionally followed by /info, /raw or a client type.
+    for segment in reversed([part for part in urlsplit(url).path.split("/") if part]):
+        identity = token_identity(unquote(segment))
+        if identity is not None:
+            return identity
+    return None
+
+
 class PasarGuardClient:
     def __init__(self, url, username="", password="", api_key="", session=None):
         self.url = panel_url(url)
         self.username, self.password, self.api_key = username, password, api_key
-        self.session = session or requests.Session()
+        self._session = session
+        self._local = threading.local()
         self.token = None
         self.timeout = float(os.environ.get("PG_HTTP_TIMEOUT", "20"))
         tls = os.environ.get("PG_VERIFY_TLS", "true").lower()
         self.verify = False if tls == "false" else os.environ.get("PG_CA_BUNDLE", True)
-        # A client is shared by Telegram's worker threads and background checks.
+        # A client is shared by Telegram handlers, reports and background checks.
+        # The lock guards only the login token, so requests can run in parallel.
         self.lock = threading.RLock()
+
+    @property
+    def session(self):
+        if self._session is not None:
+            return self._session
+        # requests.Session is not documented as thread-safe: one per thread.
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = self._local.session = requests.Session()
+        return session
 
     def _send(self, method, path, **kwargs):
         try:
@@ -153,26 +223,29 @@ class PasarGuardClient:
             raise PanelError("PasarGuard returned an invalid authentication response.")
         self.token = data["access_token"]
 
+    def _bearer(self, rejected=None):
+        with self.lock:
+            # Another thread may already have replaced a rejected token.
+            if not self.token or self.token == rejected:
+                self._login()
+            return self.token
+
     def request(self, method, path, **kwargs):
         if not path.startswith("/api/"):
             raise ValueError("Only PasarGuard API paths are allowed.")
-        with self.lock:
-            if self.api_key:
-                headers = {"X-API-Key": self.api_key}
-            else:
-                if not self.token:
-                    self._login()
-                headers = {"Authorization": f"Bearer {self.token}"}
-            response = self._send(method, path, headers=headers, **kwargs)
-            if response.status_code == 401 and not self.api_key:
-                self._login()
-                response = self._send(method, path, headers={"Authorization": f"Bearer {self.token}"}, **kwargs)
-            return self._result(response)
+        if self.api_key:
+            return self._result(self._send(method, path, headers={"X-API-Key": self.api_key}, **kwargs))
+        token = self._bearer()
+        response = self._send(method, path, headers={"Authorization": f"Bearer {token}"}, **kwargs)
+        if response.status_code == 401:
+            token = self._bearer(rejected=token)
+            response = self._send(method, path, headers={"Authorization": f"Bearer {token}"}, **kwargs)
+        return self._result(response)
 
     def list_all(self, path, key, **params):
         items, offset = [], 0
         while True:
-            data = self.request("GET", path, params={**params, "offset": offset, "limit": 100})
+            data = self.request("GET", path, params={**params, "offset": offset, "limit": PAGE_SIZE})
             if (
                 not isinstance(data, dict)
                 or not isinstance(data.get(key), list)
@@ -204,15 +277,12 @@ class PasarGuardClient:
 
     def find_user(self, text):
         if text.startswith(("https://", "http://")):
-            # Resolve against panel-provided subscription URLs. Never send admin
-            # credentials to a URL or host supplied in a Telegram message.
-            token = urlsplit(text).path.rstrip("/").rsplit("/", 1)[-1]
-            if token:
-                for user in self.users(load_sub=True):
-                    sub = urlsplit(user.get("subscription_url", "")).path.rstrip("/").rsplit("/", 1)[-1]
-                    if sub and sub == token:
-                        return self.user(user["id"])
-            raise PanelError("No matching subscription was found.", 404)
+            # Decode the token locally and fetch that one user from the panel.
+            # Never send admin credentials to a host supplied in a Telegram message.
+            identity = subscription_identity(text)
+            if identity is None:
+                raise PanelError("No matching subscription was found.", 404)
+            return self.user(identity)
         return self.user(text)
 
     def create_user(self, name, gb, days, group_ids):
@@ -230,8 +300,9 @@ class PasarGuardClient:
         return next(iter(data["updates"]), None)
 
     def clients(self):
-        # This endpoint aggregates user agents; no request per user is needed.
-        return self.request("GET", "/api/users/sub_update/chart")["segments"]
+        # Aggregated user agents of the panel's default range, the last 30 days.
+        # Daily buckets: the per-period stats are not used, only the segments.
+        return self.request("GET", "/api/users/sub_update/chart", params={"period": "day"})["segments"]
 
     def groups(self):
         return self.list_all("/api/groups", "groups")

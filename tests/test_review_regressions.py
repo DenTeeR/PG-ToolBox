@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
+import pytest
 from pyrogram.errors import FloodWait, QueryIdInvalid
 
 import holder
@@ -273,3 +274,19 @@ def test_long_numeric_qr_that_fits_is_still_accepted():
         assert image.read(8) == b"\x89PNG\r\n\x1a\n"
     finally:
         image.close()
+
+
+def test_update_keeps_existing_configuration(configured, monkeypatch, capsys):
+    db.set_monitoring(100, status="on", check_normal=45)
+    monkeypatch.setattr("builtins.input", Mock(side_effect=AssertionError("must not prompt")))
+    setup.main(["--if-needed"])
+    assert "kept" in capsys.readouterr().out
+    assert db.monitoring(100)["status"] == "on" and db.monitoring(100)["check_normal"] == 45
+
+
+def test_unconfigured_update_still_runs_setup(tmp_path, monkeypatch):
+    monkeypatch.setenv("PG_DB", str(tmp_path / "fresh.db"))
+    assert not setup.configured()
+    monkeypatch.setattr("builtins.input", Mock(side_effect=EOFError))
+    with pytest.raises(EOFError):
+        setup.main(["--if-needed"])

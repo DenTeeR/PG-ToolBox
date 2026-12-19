@@ -24,7 +24,7 @@ esac
 command -v systemctl >/dev/null || { echo "A systemd-based Debian/Ubuntu server is required."; exit 1; }
 apt-get update
 apt-get install -y python3 python3-venv git ca-certificates
-"$python_bin" -c 'import sys; sys.exit(0 if (3, 10) <= sys.version_info[:2] <= (3, 12) else "Use Python 3.10–3.12; set PG_PYTHON to its executable.")'
+"$python_bin" -c 'import sys; sys.exit(0 if (3, 10) <= sys.version_info[:2] <= (3, 13) else "Use Python 3.10–3.13; set PG_PYTHON to its executable.")'
 
 if [[ -d $install_dir/.git ]]; then
     if [[ -n $(git -c safe.directory="$install_dir" -C "$install_dir" status --porcelain) ]]; then
@@ -45,8 +45,13 @@ fi
 "$python_bin" -m venv "$install_dir/.venv"
 "$install_dir/.venv/bin/pip" install -r "$install_dir/requirements.txt"
 cd "$install_dir"
-# Prompts remain usable when the installer is fetched through curl.
-"$install_dir/.venv/bin/python" setup.py </dev/tty
+# Prompts remain usable when the installer is fetched through curl. An update
+# keeps the saved configuration; PG_RECONFIGURE=1 asks for every setting again.
+if [[ ${PG_RECONFIGURE:-0} == 1 ]]; then
+    "$install_dir/.venv/bin/python" setup.py </dev/tty
+else
+    "$install_dir/.venv/bin/python" setup.py --if-needed </dev/tty
+fi
 if ! id pg-toolbox >/dev/null 2>&1; then
     useradd --system --home-dir "$install_dir" --shell /usr/sbin/nologin pg-toolbox
 fi

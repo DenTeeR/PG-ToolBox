@@ -20,6 +20,9 @@ from monitoring import check_nodes
 from notices import pending_notices
 
 log = logging.getLogger(__name__)
+NOTICE_INTERVAL = 60
+# Long reports run beside the handlers, so the bot keeps answering meanwhile.
+REPORTS = {}
 STATUS_BUTTONS = {
     "✅ Active": "active",
     "❌ Disabled": "disabled",
@@ -149,6 +152,31 @@ async def create_batch(app, chatid, context):
             f"Created {created}/{len(names)} users. Check the panel before retrying an interrupted batch.",
             HOME,
         )
+
+
+async def run_time_report(app, chatid, category, seconds, label):
+    try:
+        yes, no = await asyncio.to_thread(time_report, db.client_for(chatid), category, seconds)
+        await send_pdf(app, chatid, yes, f"{category}: within {label}")
+        await send_pdf(app, chatid, no, f"{category}: older or never recorded")
+    except (PanelError, ValueError) as exc:
+        await say(app, chatid, "Report failed: " + escape(str(exc)), HOME)
+    except Exception:
+        log.exception("Report failed")
+        await say(app, chatid, "The report failed. Check the service log before retrying.", HOME)
+    finally:
+        REPORTS.pop(chatid, None)
+
+
+async def time_report_request(app, chatid, category, seconds, label):
+    if category != "subscription":
+        # Online times come with the user list: a quick report, sent at once.
+        await run_time_report(app, chatid, category, seconds, label)
+        return
+    if chatid in REPORTS:
+        raise ValueError("A subscription report is already running. Wait for its PDF files.")
+    REPORTS[chatid] = asyncio.create_task(run_time_report(app, chatid, category, seconds, label))
+    await say(app, chatid, "Subscription report started. The bot stays usable; the PDF files follow when ready.")
 
 
 async def show_user(app, chatid, value):
@@ -320,11 +348,13 @@ async def process_message(app, message, text):
                 await say(
                     app,
                     chatid,
-                    "Enter a period, e.g. 15 min, 24 hour or 7 day. Subscription reports check each user's history and may take a while.",
+                    "Enter a period, e.g. 15 min, 24 hour or 7 day. "
+                    "Subscription reports check each user's history and run in the background.",
                     TIMES,
                 )
             elif text == "💻 Clients":
                 segments = await panel(chatid, "clients")
+                await say(app, chatid, "<b>Subscription clients, last 30 days</b>")
                 for start in range(0, len(segments), 5):
                     await say(
                         app,
@@ -340,9 +370,7 @@ async def process_message(app, message, text):
             seconds = int(match[1]) * {"min": 60, "hour": 3600, "day": 86400}[match[2]]
             if not 0 < seconds <= 60 * 86400:
                 raise ValueError("Choose a period between 1 minute and 60 days.")
-            yes, no = await asyncio.to_thread(time_report, db.client_for(chatid), context["category"], seconds)
-            await send_pdf(app, chatid, yes, f"{context['category']}: within {text}")
-            await send_pdf(app, chatid, no, f"{context['category']}: older or never recorded")
+            await time_report_request(app, chatid, context["category"], seconds, text)
         elif mode == "search":
             await say(app, chatid, await panel_search(chatid, text))
         elif mode == "qr":
@@ -657,7 +685,7 @@ async def notice_loop(app, chatid):
             log.warning("Expiry check failed: %s", exc)
         except Exception:
             log.exception("Expiry check failed")
-        await asyncio.sleep(30)
+        await asyncio.sleep(NOTICE_INTERVAL)
 
 
 async def main():
@@ -674,6 +702,7 @@ async def main():
         try:
             await idle()
         finally:
+            jobs += REPORTS.values()
             for job in jobs:
                 job.cancel()
             await asyncio.gather(*jobs, return_exceptions=True)

@@ -115,3 +115,49 @@ def test_monitor_reconnect_posts_and_accepts_202(configured, monkeypatch):
     assert "Reconnect failed" in messages[0]
     db.set_monitoring(100, status="off")
     assert check_nodes(100)[0] == []
+
+
+def test_alerts_fetch_only_expired_and_limited_users(configured):
+    assert db.toggle_alerts(100)
+    configured.session.calls.clear()
+    pending_notices(100)
+    statuses = [c[2]["params"].get("status") for c in configured.session.calls if c[1] == "/api/users"]
+    assert statuses == ["expired", "limited"]
+
+
+def test_alert_state_is_written_only_on_transitions(configured, monkeypatch):
+    configured.session.users[0]["status"] = "expired"
+    assert db.toggle_alerts(100)  # Already expired when enabled: the baseline.
+    writes = []
+    monkeypatch.setattr(db, "record_status", lambda *args: writes.append(args))
+    for _ in range(3):
+        assert pending_notices(100) == []
+    assert writes == [] and db.alert_states(100) == {42: "expired"}
+    configured.session.users[0]["status"] = "active"  # Renewed: forgotten, alerts again later.
+    assert pending_notices(100) == [] and db.alert_states(100) == {}
+    configured.session.users[0]["status"] = "expired"
+    assert pending_notices(100)[0][:2] == (42, "expired")
+
+
+def test_subscription_report_runs_lookups_in_parallel_and_keeps_order():
+    import threading
+    import time
+
+    active, peak, lock = [0], [0], threading.Lock()
+    now = datetime.now(timezone.utc).isoformat()
+
+    def last_update(user_id):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        time.sleep(0.05)
+        with lock:
+            active[0] -= 1
+        return {"created_at": now} if user_id % 2 else None
+
+    api = Mock()
+    api.users.return_value = [{"id": i, "username": f"u{i:02}"} for i in range(1, 13)]
+    api.last_subscription_update.side_effect = last_update
+    yes, no = time_report(api, "subscription", 3600)
+    assert yes == [f"u{i:02}" for i in range(1, 13, 2)] and no == [f"u{i:02}" for i in range(2, 13, 2)]
+    assert peak[0] > 1

@@ -240,3 +240,28 @@ async def test_changing_bot_admin_password_updates_local_login(configured):
     await click(app, "apass|2")
     await send(app, "AAaa12!!Updated")
     assert db.config(100)["password"] == "AAaa12!!Updated"
+
+
+async def test_subscription_report_runs_in_background_and_bot_stays_usable(configured, monkeypatch):
+    import asyncio
+
+    release = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def slow_report(api, category, seconds):
+        asyncio.run_coroutine_threadsafe(release.wait(), loop).result()
+        return ["alice"], []
+
+    monkeypatch.setattr(holder, "time_report", slow_report)
+    app = telegram()
+    await send(app, "👤 Users")
+    await send(app, "📡 Sub Update list")
+    await send(app, "7 day")  # Returns at once; the report continues.
+    assert "started" in app.send_message.call_args.args[1]
+    await send(app, "7 day")
+    assert "already running" in app.send_message.call_args.args[1]
+    await send(app, "/start")  # Other commands are still answered meanwhile.
+    assert "PG-ToolBox" in app.send_message.call_args.args[1]
+    release.set()
+    await holder.REPORTS[100]
+    assert app.send_document.await_count == 1 and 100 not in holder.REPORTS

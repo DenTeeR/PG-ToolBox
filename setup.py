@@ -3,6 +3,7 @@
 import getpass
 import os
 import sqlite3
+import sys
 from datetime import datetime, timezone
 from contextlib import closing
 
@@ -28,7 +29,24 @@ def save_config(chatid, token, url, admin_name="", password="", api_key=""):
     db._client.cache_clear()
 
 
-def main():
+def configured():
+    """True when a PasarGuard configuration and bot token are already saved."""
+    if not db.db_path().exists():
+        return False
+    db.initialize()
+    try:
+        db.config()
+        db.bot_token()
+    except ValueError:
+        return False
+    return True
+
+
+def main(argv=()):
+    if "--if-needed" in argv and configured():
+        # Updates keep the saved panel, bot token, monitoring and alert settings.
+        print("Existing PG-ToolBox configuration kept. Run setup.py without --if-needed to change it.")
+        return
     print("PG-ToolBox · PasarGuard 5.6.0 configuration")
     raw_chatid = input("Your private Telegram user/chat ID: ").strip()
     if not raw_chatid.isascii() or not raw_chatid.isdigit() or int(raw_chatid) <= 0:
@@ -64,6 +82,6 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        main(sys.argv[1:])
     except (ValueError, PanelError) as exc:
         raise SystemExit(str(exc)) from None

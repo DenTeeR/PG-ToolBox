@@ -1,3 +1,5 @@
+import base64
+import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import Mock
@@ -7,7 +9,17 @@ import pytest
 import requests
 
 from Function.api import MAX_DURATION, PanelError, PasarGuardClient, create_payload, panel_url
+from Function.api import subscription_identity, token_identity
 from tests.conftest import Reply
+
+
+def b64(text):
+    return base64.b64encode(text.encode(), altchars=b"-_").decode().rstrip("=")
+
+
+def subscription_token(data):
+    # app/utils/jwt.py create_subscription_token: "<b64 payload>.<b64 HMAC>".
+    return b64(data) + "." + b64("x" * 32)
 
 
 def test_all_client_operations_match_official_routes_and_models(api):
@@ -15,7 +27,7 @@ def test_all_client_operations_match_official_routes_and_models(api):
     assert api.users()[0]["username"] == "alice"
     assert api.user("user@domain.com")["id"] == 42
     assert api.user(42)["id"] == 42
-    assert api.find_user("https://other.example/custom/token42")["id"] == 42
+    assert api.find_user("https://other.example/custom/" + subscription_token("v3,42,1764000000"))["id"] == 42
     assert api.last_subscription_update(42)["user_agent"] == "Happ"
     assert api.clients()[0]["name"] == "Happ"
     assert len(api.roles()) == 2  # The fake server caps pages at one item.
@@ -111,6 +123,67 @@ def test_subscription_lookup_never_requests_user_supplied_host(api):
     with pytest.raises(PanelError):
         api.find_user("https://evil.example/private/no-such-token")
     assert all(path.startswith("/api/") for _, path, _ in api.session.calls)
+
+
+def test_every_pasarguard_token_format_names_its_user():
+    # Each generated subscription_url carries a new issue time, so a pasted
+    # link must be decoded rather than compared with the panel's current URL.
+    new = subscription_token("v3,42,1764000000")
+    assert subscription_identity(f"https://sub.example/sub/{new}") == 42
+    assert subscription_identity(f"https://sub.example/sub/{new}/info") == 42
+    assert subscription_identity(f"https://sub.example/sub/{new}/v2ray-json?x=1#name") == 42
+    assert token_identity(subscription_token("v2,7,1764000000")) == 7
+    assert token_identity(b64("alice,1764000000") + "abcdef0123") == "alice"
+    jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." + b64(json.dumps({"sub": "bob", "access": "subscription"})) + ".sig"
+    assert token_identity(jwt) == "bob"
+    admin_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." + b64(json.dumps({"sub": "boss", "access": "sudo"})) + ".sig"
+    for token in (admin_jwt, "short", "not*base64*at*all*here", subscription_token("v3,x,1"), b64("a,b") + "0123456789"):
+        assert token_identity(token) is None
+
+
+def test_subscription_lookup_fetches_one_user_not_the_whole_list(api):
+    user = api.find_user("https://sub.example/sub/" + b64("alice,1764000000") + "abcdef0123")
+    assert user["username"] == "alice"
+    assert [path for _, path, _ in api.session.calls] == ["/api/user/by-username/alice"]
+    api.session.calls.clear()
+    api.find_user("https://sub.example/sub/" + subscription_token("v3,42,1764000000"))
+    assert [path for _, path, _ in api.session.calls] == ["/api/user/by-id/42"]
+
+
+def test_clients_ask_for_daily_buckets_of_the_default_range(api):
+    api.clients()
+    assert api.session.calls[-1][2]["params"] == {"period": "day"}
+
+
+def test_concurrent_requests_share_one_token_refresh():
+    lock = threading.Lock()
+    logins = []
+
+    class Server:
+        def request(self, method, url, **kwargs):
+            if url.endswith("/api/admin/token"):
+                with lock:
+                    logins.append(1)
+                    return Reply({"access_token": f"t{len(logins) + 1}"})
+            return Reply(code=401) if kwargs["headers"]["Authorization"] == "Bearer t1" else Reply({"ok": True})
+
+    api = PasarGuardClient("https://panel.example", "admin", "pw", session=Server())
+    api.token = "t1"
+    threads = [threading.Thread(target=api.current_admin) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(logins) == 1  # One replacement for the rejected token, not one per thread.
+
+
+def test_default_sessions_are_per_thread():
+    api = PasarGuardClient("https://panel.example", api_key="key")
+    sessions = []
+    thread = threading.Thread(target=lambda: sessions.append(api.session))
+    thread.start()
+    thread.join()
+    assert api.session is api.session and sessions[0] is not api.session
 
 
 def test_incomplete_pagination_is_an_error():

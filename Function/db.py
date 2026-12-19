@@ -142,8 +142,11 @@ def alerts_enabled(chatid):
 
 
 def toggle_alerts(chatid):
+    from notices import alerting_users
+
     enabled = alerts_enabled(chatid)
-    users = client_for(chatid).users() if not enabled else []
+    # Baseline: users already expired / limited when alerts are enabled.
+    users = alerting_users(client_for(chatid)).values() if not enabled else []
     with connect() as conn:
         if not enabled:
             conn.execute("DELETE FROM alert_state WHERE chatid=?", (chatid,))
@@ -154,10 +157,16 @@ def toggle_alerts(chatid):
     return not enabled
 
 
-def alert_status(chatid, user_id):
+def alert_states(chatid):
     with connect() as conn:
-        row = conn.execute("SELECT status FROM alert_state WHERE chatid=? AND user_id=?", (chatid, user_id)).fetchone()
-        return row[0] if row else None
+        rows = conn.execute("SELECT user_id, status FROM alert_state WHERE chatid=?", (chatid,)).fetchall()
+    return {row[0]: row[1] for row in rows}
+
+
+def forget_statuses(chatid, user_ids):
+    if user_ids:
+        with connect() as conn:
+            conn.executemany("DELETE FROM alert_state WHERE chatid=? AND user_id=?", [(chatid, i) for i in user_ids])
 
 
 def record_status(chatid, user_id, status):

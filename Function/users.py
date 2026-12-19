@@ -1,6 +1,7 @@
 """Presentation and reports for PasarGuard's datetime and subscription models."""
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from html import escape
@@ -8,6 +9,10 @@ from io import BytesIO
 
 from reportlab.lib.pagesizes import A4
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle
+
+# PasarGuard has no bulk "last subscription update" API: one request per user.
+# A few parallel requests keep large panels fast without flooding the panel.
+REPORT_WORKERS = 4
 
 
 def utc_datetime(value):
@@ -82,14 +87,22 @@ def find_similar(api, text):
 
 
 def time_report(api, category, seconds):
-    yes, no = [], []
-    for user in api.users():
-        if category == "subscription":
+    users = api.users()
+    if category == "subscription":
+
+        def last_update(user):
             update = api.last_subscription_update(user["id"])
-            value = update["created_at"] if update else None
-        else:
-            value = user.get("online_at")
-        (yes if recent(value, seconds) else no).append(user["username"])
+            return update["created_at"] if update else None
+
+        with ThreadPoolExecutor(max_workers=REPORT_WORKERS) as pool:
+            values = list(pool.map(last_update, users))
+    else:
+        values = [user.get("online_at") for user in users]
+    # One reference time, so the result does not depend on how long the report took.
+    now = datetime.now(timezone.utc)
+    yes, no = [], []
+    for user, value in zip(users, values):
+        (yes if recent(value, seconds, now) else no).append(user["username"])
     return sorted(yes), sorted(no)
 
 
